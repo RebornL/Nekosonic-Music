@@ -35,6 +35,41 @@ export const usePlayerStore = defineStore('player', () => {
   const likedStore = useLikedStore();
   const { addRecent } = recentStore;
 
+  /** 启动恢复标记：currentSong 来自最近播放记录，后端尚未加载任何音频 */
+  const restoredFromLast = ref(false);
+
+  /// 设置当前歌曲并重置播放进度（未播放、位置 0:00）
+  function setSongState(song: Song) {
+    currentSong.value = song;
+    playing.value = false;
+    currentTime.value = 0;
+    duration.value = (song.dt || 0) / 1000;
+  }
+
+  /// 恢复态处理：currentSong 来自最近播放恢复、后端尚未加载音频时，
+  /// 任何"播放当前歌"的入口都必须走 playCurrent 完整加载（resumeAudio 无效——
+  /// Rust 侧 audio_active=false 时不置位 is_playing，会造成 UI 假播放无声音）。
+  /// 返回 true 表示已接管播放，调用方应 return。
+  /// 标志不在本函数清除：playCurrent 成功由 onPlaybackStarted 清除；
+  /// 失败（VIP/下架/网络）时保留，下次点击可重试完整加载。
+  async function handleRestoredPlayback(): Promise<boolean> {
+    if (restoredFromLast.value && currentSong.value && !playing.value) {
+      await playCurrent();
+      return true;
+    }
+    return false;
+  }
+
+  /// 启动恢复：从最近播放记录取上次曲目，仅显示（不自动播放、位置 0:00）
+  /// 语义 = "显示上次播放的曲目"，recent_local[0] 即上次真正播放过的歌（FM 也算）
+  const lastSong = recentStore.recentLocal[0];
+  if (lastSong?.id) {
+    setSongState(lastSong);
+    queue.value = [lastSong];
+    currentIndex.value = 0;
+    restoredFromLast.value = true;
+  }
+
   let tickInterval: ReturnType<typeof setInterval> | null = null;
   let tickGeneration = 0;
   function clearTick() {
@@ -261,6 +296,8 @@ export const usePlayerStore = defineStore('player', () => {
 
     const idx = queue.value.findIndex(s => s.id === song.id);
     if (idx !== -1 && idx === currentIndex.value && currentSong.value?.id === song.id) {
+      // 恢复态：点击的正是恢复的曲目，走完整加载而非 resumeAudio
+      if (await handleRestoredPlayback()) return;
       if (!playing.value) {
         await AudioApi.resumeAudio();
         playing.value = true;
@@ -287,6 +324,8 @@ export const usePlayerStore = defineStore('player', () => {
       const sameQueue = queue.value.length === songs.length
         && queue.value.every((s, i) => s.id === songs[i].id);
       if (sameQueue) {
+        // 恢复态：点击的正是恢复的曲目，走完整加载而非 resumeAudio
+        if (await handleRestoredPlayback()) return;
         // 同一首歌且同队列：切换播放/暂停
         if (playing.value) {
           await AudioApi.pauseAudio();
@@ -349,6 +388,7 @@ export const usePlayerStore = defineStore('player', () => {
 
   /// 播放启动成功后的统一处理：设置状态、启动 tick、记录最近播放、上报状态
   function onPlaybackStarted(song: Song, isFm: boolean) {
+    restoredFromLast.value = false;
     playing.value = true;
     if (isFm) duration.value = (song.dt || 0) / 1000;
     currentTime.value = 0;
@@ -421,10 +461,7 @@ export const usePlayerStore = defineStore('player', () => {
     }
 
     try {
-      currentSong.value = song;
-      playing.value = false;
-      currentTime.value = 0;
-      duration.value = (song.dt || 0) / 1000;
+      setSongState(song);
 
       if (song.localPath) {
         await AudioApi.playLocalAudio(song.localPath);
@@ -516,6 +553,7 @@ export const usePlayerStore = defineStore('player', () => {
         const backendPlaying = await AudioApi.isAudioPlaying();
         if (seq !== _playSeq) return;
         if (backendPlaying) {
+          restoredFromLast.value = false;
           playing.value = true;
           startTick();
           addRecent(song);
@@ -594,6 +632,8 @@ export const usePlayerStore = defineStore('player', () => {
 
   async function toggle() {
     if (switching.value) return;
+    // 恢复态：后端未加载音频，resumeAudio 无效，必须走 playCurrent 完整加载
+    if (await handleRestoredPlayback()) return;
     try {
       const backendPlaying = await AudioApi.isAudioPlaying();
       if (backendPlaying !== playing.value) {
