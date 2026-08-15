@@ -11,6 +11,29 @@ import { MusicApi, AudioApi } from '../api';
 import { listen, emit } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
+/// 上次播放列表持久化键：存 { queue: Song[], currentIndex: number }
+const LAST_QUEUE_KEY = 'last_queue';
+
+interface LastQueueData {
+  queue: Song[];
+  currentIndex: number;
+}
+
+function loadLastQueue(): LastQueueData | null {
+  try {
+    const raw = localStorage.getItem(LAST_QUEUE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!Array.isArray(data.queue) || data.queue.length === 0) return null;
+    const idx = Number.isInteger(data.currentIndex) && data.currentIndex >= 0 && data.currentIndex < data.queue.length
+      ? data.currentIndex
+      : 0;
+    if (!data.queue[idx]?.id) return null;
+    return { queue: data.queue, currentIndex: idx };
+  } catch { /* 忽略 */ }
+  return null;
+}
+
 export const usePlayerStore = defineStore('player', () => {
   const currentSong = ref<Song | null>(null);
   const playing = ref(false);
@@ -60,18 +83,38 @@ export const usePlayerStore = defineStore('player', () => {
     return false;
   }
 
-  /// 启动恢复：从最近播放记录取上次曲目，仅显示（不自动播放、位置 0:00）
-  /// 语义 = "显示上次播放的曲目"，recent_local[0] 即上次真正播放过的歌（FM 也算）
-  const lastSong = recentStore.recentLocal[0];
-  if (lastSong?.id) {
-    setSongState(lastSong);
-    queue.value = [lastSong];
-    currentIndex.value = 0;
+  /// 启动恢复：优先恢复上次播放列表（queue+currentIndex），无则取最近播放单曲。
+  /// 均仅显示（不自动播放、位置 0:00）
+  const savedQueue = loadLastQueue();
+  if (savedQueue) {
+    queue.value = savedQueue.queue;
+    currentIndex.value = savedQueue.currentIndex;
+    setSongState(savedQueue.queue[savedQueue.currentIndex]);
     restoredFromLast.value = true;
+  } else {
+    const lastSong = recentStore.recentLocal[0];
+    if (lastSong?.id) {
+      setSongState(lastSong);
+      queue.value = [lastSong];
+      currentIndex.value = 0;
+      restoredFromLast.value = true;
+    }
   }
 
   let tickInterval: ReturnType<typeof setInterval> | null = null;
   let tickGeneration = 0;
+
+  /// 播放列表持久化：queue/currentIndex 变化时防抖写入 last_queue。
+  /// queue 为空（FM 模式/清空）不写——FM 是动态加载，清空由 clearQueue 显式删 key。
+  let queuePersistTimer: ReturnType<typeof setTimeout> | undefined;
+  watch([queue, currentIndex], () => {
+    if (queue.value.length === 0) return;
+    clearTimeout(queuePersistTimer);
+    queuePersistTimer = setTimeout(() => {
+      localStorage.setItem(LAST_QUEUE_KEY, JSON.stringify({ queue: queue.value, currentIndex: currentIndex.value }));
+    }, 2000);
+  }, { deep: true });
+
   function clearTick() {
     if (tickInterval) { clearInterval(tickInterval); tickInterval = null; }
     tickGeneration++;
@@ -703,6 +746,7 @@ export const usePlayerStore = defineStore('player', () => {
     stop();
     queue.value = [];
     currentIndex.value = -1;
+    localStorage.removeItem(LAST_QUEUE_KEY);
   }
 
   async function seek(time: number) {
